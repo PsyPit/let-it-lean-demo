@@ -184,10 +184,41 @@ body {
 	window.addEventListener('paste', swallow, true);
 	document.addEventListener('paste', swallow, true);
 }());
+
+// No JS eval in this page (the CSP forbids it). GDScript's JavaScriptBridge.eval
+// calls the global eval; this allow-list answers the game's own known snippets
+// natively and refuses anything else, so no code string is ever evaluated.
+// web/audit_web.py checks that every JavaScriptBridge.eval in the game is listed.
+(function () {
+	const ALLOWED = {
+		'window.devicePixelRatio': () => window.devicePixelRatio,
+		"(function(){var c=document.querySelector('canvas');if(c){c.focus();}})()": () => {
+			const c = document.querySelector('canvas');
+			if (c) {
+				c.focus();
+			}
+		},
+	};
+	window.eval = function (code) {
+		const fn = Object.prototype.hasOwnProperty.call(ALLOWED, code) ? ALLOWED[code] : null;
+		if (fn) {
+			return fn();
+		}
+		console.warn('WEBEVAL refused: ' + String(code).slice(0, 120));
+		return null;
+	};
+}());
+// The first press anywhere on the game gives the canvas keyboard focus.
+document.addEventListener('pointerdown', (evt) => {
+	const c = document.getElementById('canvas');
+	if (c && evt.target === c && document.activeElement !== c) {
+		c.focus();
+	}
+}, true);
 		</script>
 		<script src="index.js"></script>
 		<script>
-const GODOT_CONFIG = Object.assign({"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":153472,"index.wasm":39514754},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4}, {
+const GODOT_CONFIG = Object.assign({"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":175196,"index.wasm":39514754},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4}, {
 	// No IndexedDB: user:// lives in memory only and is gone on reload.
 	'persistentPaths': [],
 	// Opt-in debug modes (?at=1, ?replay=1, ?perf=1) reach Godot as user args;
