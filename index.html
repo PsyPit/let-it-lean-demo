@@ -263,7 +263,7 @@ document.addEventListener('pointerdown', (evt) => {
 		</script>
 		<script src="index.js"></script>
 		<script>
-const GODOT_CONFIG = Object.assign({"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":2009084,"index.wasm":18668492},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4}, {
+const GODOT_CONFIG = Object.assign({"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":294236,"index.wasm":18668492},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4}, {
 	// No IndexedDB: user:// lives in memory only and is gone on reload.
 	'persistentPaths': [],
 	// Opt-in debug modes (?at=1, ?replay=1, ?perf=1) reach Godot as user args;
@@ -350,12 +350,11 @@ const engine = new Engine(GODOT_CONFIG);
 		displayFailureNotice(missingMsg + missing.join('\n'));
 	} else {
 		setStatusMode('progress');
-		// Same steps as engine.startGame(), but the pck download starts when the
-		// wasm is ~95% in, not at the same time: the wasm then arrives ~1.5 s
-		// earlier and compiles / instantiates while the pck finishes on the
-		// same link (Fast 4G), instead of compiling after everything arrived.
-		// (perf-v2: 95% measured best; 90% delays the wasm's last bytes, 100%
-		// leaves the link idle while the main thread finishes the wasm.)
+		// Same steps as engine.startGame(), but the pck download starts near the
+		// end of the wasm, not at the same time: the wasm then arrives earlier and
+		// instantiates while the pck finishes on the same link (Fast 4G), instead
+		// of compiling after everything arrived. (perf-v2 used 95% via the progress
+		// callback; load-v4: 99.5% on the byte count, see PCK_AT below.)
 		const exe = GODOT_CONFIG['executable'];
 		const pack = exe + '.pck';
 		const sizes = GODOT_CONFIG['fileSizes'] || {};
@@ -368,12 +367,49 @@ const engine = new Engine(GODOT_CONFIG);
 			}
 			return packPromise;
 		};
+		// load-v4: the pck starts when 99.5% of the wasm is in. The wasm body passes
+		// through this counter (same bytes, same Response otherwise), so the pck
+		// starts on the wasm's own byte count instead of the loader's progress
+		// callback, which runs on requestAnimationFrame and stalls (by ~0.3 s)
+		// while the main thread is busy. With the smaller load-v4 pck (~0.55 MB
+		// gzip) the pck then lands about when the wasm has been instantiated
+		// (A54 profile: ~0.35 s after its last byte).
+		const PCK_AT = 0.995;
+		const wasmUrl = exe + '.wasm';
+		const fetch0 = window.fetch.bind(window);
+		window.fetch = function (input, init) {
+			const url = typeof input === 'string' ? input : (input && input.url) || '';
+			if (packPromise !== null || !url.split('?')[0].endsWith(wasmUrl)) {
+				return fetch0(input, init);
+			}
+			return fetch0(input, init).then((r) => {
+				if (!r.ok || !r.body) {
+					return r;
+				}
+				const reader = r.body.getReader();
+				let got = 0;
+				const body = new ReadableStream({
+					pull(controller) {
+						return reader.read().then(({ done, value }) => {
+							if (done) {
+								controller.close();
+								startPack();
+								return;
+							}
+							got += value.length;
+							controller.enqueue(value);
+							if (wasmSize > 0 && got >= PCK_AT * wasmSize) {
+								startPack();
+							}
+						});
+					},
+				});
+				return new Response(body, { status: r.status, statusText: r.statusText, headers: r.headers });
+			});
+		};
 		progressHook = function (current, total) {
 			// current = received bytes so far (uncompressed; the host's gzip is
 			// transparent), total = the files started so far; the bar uses wasm + pck.
-			if (packPromise === null && (wasmSize === 0 || current >= 0.95 * wasmSize)) {
-				startPack();
-			}
 			const all = Math.max(allBytes, total);
 			if (current > 0 && all > 0) {
 				const pct = Math.min(100, Math.floor((current / all) * 100));
@@ -387,9 +423,41 @@ const engine = new Engine(GODOT_CONFIG);
 				loadText.textContent = 'Loading…';
 			}
 		};
-		engine.init(exe)   // starts the wasm download; the hook starts the pck at ~95%
-			.then(() => startPack())
-			.then(() => engine.start({ 'args': ['--main-pack', pack].concat(GODOT_CONFIG['args'] || []) }))
+		// load-v4: what the first frame does not need (the pub room, the later
+		// specials, debug / test scripts) comes in a side pack (index.side.pck,
+		// same origin, ~0.65 MB gzip), fetched once the main pck is in, so it never
+		// shares the link with the wasm / pck. It is copied into the engine's
+		// in-memory file system (synchronously, so the engine never sees half a
+		// file); scripts/core/side_pack.gd mounts it. A failed fetch leaves the room
+		// and the later specials out; the game itself still runs.
+		let sideBuf = null;
+		let inited = false;
+		const SIDE_FS_PATH = '/tmp/let_it_lean/index.side.pck';   // = SidePack.PATH
+		const copySide = () => {
+			if (inited && sideBuf !== null) {
+				engine.copyToFS(SIDE_FS_PATH, sideBuf);
+				sideBuf = null;
+			}
+		};
+		const fetchSide = () => {
+			fetch(exe + '.side.pck', { credentials: 'same-origin', cache: 'default' })
+				.then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error('HTTP ' + r.status))))
+				.then((buf) => {
+					sideBuf = buf;
+					copySide();
+				})
+				.catch((e) => console.warn('WEBSIDE side pack not loaded: ' + e));
+		};
+		engine.init(exe)   // starts the wasm download; the fetch counter starts the pck near its end
+			.then(() => {
+				inited = true;   // the in-memory file system exists from here on
+				copySide();
+				return startPack();
+			})
+			.then(() => {
+				fetchSide();
+				return engine.start({ 'args': ['--main-pack', pack].concat(GODOT_CONFIG['args'] || []) });
+			})
 			.then(() => {
 				setStatusMode('hidden');
 			}, displayFailureNotice);
