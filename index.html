@@ -7,6 +7,18 @@
 		<meta name="referrer" content="no-referrer">
 		<meta name="viewport" content="width=device-width, user-scalable=no, initial-scale=1.0">
 		<title>Let It Lean</title>
+		<script>
+			// Start the engine wasm download while the page is still parsing (the
+			// loader's own fetch() then reuses this response): ~0.1 s earlier on 4G.
+			(function () {
+				const l = document.createElement('link');
+				l.rel = 'preload';
+				l.as = 'fetch';
+				l.crossOrigin = 'anonymous';
+				l.href = 'index.js'.replace(/\.js$/, '.wasm');
+				document.head.appendChild(l);
+			}());
+		</script>
 		<style>
 html, body, #canvas {
 	margin: 0;
@@ -73,10 +85,39 @@ body {
 	display: none;
 }
 
+/* Loading panel (perf-v2): real byte progress from the engine loader, system
+   fonts only (no web fonts are fetched). */
 #status-progress {
-	bottom: 10%;
-	width: 50%;
+	bottom: 8%;
+	width: min(70%, 28rem);
 	margin: 0 auto;
+	text-align: center;
+	color: #f2e6cf;
+	font-family: system-ui, -apple-system, 'Segoe UI', Roboto, Arial, sans-serif;
+	z-index: 1;
+}
+#load-title {
+	font-size: 1.5rem;
+	font-weight: bold;
+	color: #f2c94c;
+	margin-bottom: 0.6rem;
+}
+#load-track {
+	height: 0.7rem;
+	border-radius: 0.35rem;
+	background: rgba(255, 255, 255, 0.15);
+	overflow: hidden;
+}
+#load-bar {
+	height: 100%;
+	width: 0%;
+	background: #f2c94c;
+	transition: width 0.15s linear;
+}
+#load-text {
+	margin-top: 0.5rem;
+	font-size: 0.95rem;
+	font-variant-numeric: tabular-nums;
 }
 
 #status-notice {
@@ -153,8 +194,12 @@ body {
 		</noscript>
 
 		<div id="status">
-			<img id="status-splash" class="show-image--true fullsize--true use-filter--true" src="index.png" alt="">
-			<progress id="status-progress"></progress>
+			<!-- perf-v2: no splash image (one request less on the critical path); the panel below shows the title. -->
+			<div id="status-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+				<div id="load-title">Let It Lean</div>
+				<div id="load-track"><div id="load-bar"></div></div>
+				<div id="load-text">Loading…</div>
+			</div>
 			<div id="status-notice"></div>
 		</div>
 
@@ -218,7 +263,7 @@ document.addEventListener('pointerdown', (evt) => {
 		</script>
 		<script src="index.js"></script>
 		<script>
-const GODOT_CONFIG = Object.assign({"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":12565640,"index.wasm":39514754},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4}, {
+const GODOT_CONFIG = Object.assign({"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":2003004,"index.wasm":18668492},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4}, {
 	// No IndexedDB: user:// lives in memory only and is gone on reload.
 	'persistentPaths': [],
 	// Opt-in debug modes (?at=1, ?replay=1, ?perf=1) reach Godot as user args;
@@ -235,12 +280,23 @@ new MutationObserver(() => {
 		document.title = PAGE_TITLE;
 	}
 }).observe(document.querySelector('title'), { childList: true, characterData: true, subtree: true });
+// Loader progress goes through a hook set below (the engine reads onProgress at init).
+let progressHook = null;
+GODOT_CONFIG['onProgress'] = function (current, total) {
+	if (progressHook) {
+		progressHook(current, total);
+	}
+};
 const engine = new Engine(GODOT_CONFIG);
 
 (function () {
 	const statusOverlay = document.getElementById('status');
 	const statusProgress = document.getElementById('status-progress');
 	const statusNotice = document.getElementById('status-notice');
+	const loadBar = document.getElementById('load-bar');
+	const loadText = document.getElementById('load-text');
+	const mb = (b) => (b / 1048576).toFixed(1);
+	let lastPct = -1;
 
 	let initializing = true;
 	let statusMode = '';
@@ -294,19 +350,49 @@ const engine = new Engine(GODOT_CONFIG);
 		displayFailureNotice(missingMsg + missing.join('\n'));
 	} else {
 		setStatusMode('progress');
-		engine.startGame({
-			'onProgress': function (current, total) {
-				if (current > 0 && total > 0) {
-					statusProgress.value = current;
-					statusProgress.max = total;
-				} else {
-					statusProgress.removeAttribute('value');
-					statusProgress.removeAttribute('max');
+		// Same steps as engine.startGame(), but the pck download starts when the
+		// wasm is ~95% in, not at the same time: the wasm then arrives ~1.5 s
+		// earlier and compiles / instantiates while the pck finishes on the
+		// same link (Fast 4G), instead of compiling after everything arrived.
+		// (perf-v2: 95% measured best; 90% delays the wasm's last bytes, 100%
+		// leaves the link idle while the main thread finishes the wasm.)
+		const exe = GODOT_CONFIG['executable'];
+		const pack = exe + '.pck';
+		const sizes = GODOT_CONFIG['fileSizes'] || {};
+		const wasmSize = sizes[exe + '.wasm'] || 0;
+		const allBytes = Object.keys(sizes).reduce((a, k) => a + sizes[k], 0);
+		let packPromise = null;
+		const startPack = () => {
+			if (packPromise === null) {
+				packPromise = engine.preloadFile(pack, pack);
+			}
+			return packPromise;
+		};
+		progressHook = function (current, total) {
+			// current = received bytes so far (uncompressed; the host's gzip is
+			// transparent), total = the files started so far; the bar uses wasm + pck.
+			if (packPromise === null && (wasmSize === 0 || current >= 0.95 * wasmSize)) {
+				startPack();
+			}
+			const all = Math.max(allBytes, total);
+			if (current > 0 && all > 0) {
+				const pct = Math.min(100, Math.floor((current / all) * 100));
+				if (pct !== lastPct) {
+					lastPct = pct;
+					loadBar.style.width = pct + '%';
+					statusProgress.setAttribute('aria-valuenow', String(pct));
+					loadText.textContent = pct >= 100 ? 'Starting…' : 'Downloading ' + mb(current) + ' / ' + mb(all) + ' MB (' + pct + '%)';
 				}
-			},
-		}).then(() => {
-			setStatusMode('hidden');
-		}, displayFailureNotice);
+			} else {
+				loadText.textContent = 'Loading…';
+			}
+		};
+		engine.init(exe)   // starts the wasm download; the hook starts the pck at ~95%
+			.then(() => startPack())
+			.then(() => engine.start({ 'args': ['--main-pack', pack].concat(GODOT_CONFIG['args'] || []) }))
+			.then(() => {
+				setStatusMode('hidden');
+			}, displayFailureNotice);
 	}
 }());
 		</script>
